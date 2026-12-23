@@ -34,7 +34,28 @@ def epoch_pass(model, loader, device, config, optimizer=None):
     return total / count
 
 
-def train(config, manifest, output, device_name="auto", resume=None):
+def initialize_e0(model, path, encoder_only=False):
+    source = load_checkpoint(path)
+    if model.experiment != "E0" or source["config"]["experiment"] != "E0":
+        raise ValueError("Transfer requires E0 source and target")
+    weights = source["model"]
+    expected = model.state_dict()
+    if weights.keys() != expected.keys() or any(
+            weights[k].shape != v.shape for k, v in expected.items()):
+        raise ValueError("Incompatible E0 keys or shapes")
+    if encoder_only:
+        model.encoder.load_state_dict({k[len("encoder."):]: v for k, v in weights.items()
+                                       if k.startswith("encoder.")})
+    else:
+        model.load_state_dict(weights)
+    return dict(mode="encoder" if encoder_only else "full", sha256=file_sha256(path),
+                source_epoch=source["epoch"])
+
+
+def train(config, manifest, output, device_name="auto", resume=None, pretrained=None,
+          encoder_only=False):
+    if (resume and pretrained) or (encoder_only and not pretrained):
+        raise ValueError("Choose resume or pretrained; encoder_only requires pretrained")
     manifest = Path(manifest).resolve()
     rows = read_manifest(manifest)
     development_rows = [row for row in rows if row["split"] in ("train", "val")]
@@ -49,10 +70,12 @@ def train(config, manifest, output, device_name="auto", resume=None):
     if not any(record["foreground_pixels"] > 0 for record in records if record["split"] == "train"):
         raise ValueError("Training set contains no target fluorescence; add reviewed positive labels")
     model = FluorescenceUNet(config["experiment"]).to(device)
+    initialization = initialize_e0(model, pretrained, encoder_only) if pretrained else dict(mode="random")
     optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"])
     start, best, stale, history, best_checkpoint = 0, float("inf"), 0, [], None
     if resume:
         checkpoint = load_checkpoint(resume)
+        initialization = checkpoint.get("initialization", dict(mode="unknown"))
         old_config = checkpoint["config"]
         if any(config[key] != old_config[key] for key in config if key != "epochs"):
             raise ValueError("Resume allows only epochs to change; use original configuration")
@@ -70,6 +93,7 @@ def train(config, manifest, output, device_name="auto", resume=None):
             raise ValueError("Matching best.pt is required when resuming last.pt")
     output = fresh_directory(output)
     write_json(output / "config.json", config)
+    write_json(output / "initialization.json", initialization)
     write_json(output / "environment.json", environment(device))
     write_json(output / "data_inventory.json", records)
     snapshot_rows = [{**row, "image": str((manifest.parent / row["image"]).resolve()),
@@ -113,7 +137,8 @@ def train(config, manifest, output, device_name="auto", resume=None):
                             best_val_loss=best, learning_rate=used_lr,
                             next_learning_rate=optimizer.param_groups[0]["lr"],
                             seconds=time.monotonic() - started))
-        payload = dict(format_version=1, model=model.state_dict(), optimizer=optimizer.state_dict(),
+        payload = dict(format_version=1, initialization=initialization,
+                       model=model.state_dict(), optimizer=optimizer.state_dict(),
                        epoch=epoch + 1, val_loss=val_loss, best_val_loss=best, stale=stale,
                        config=config, data_fingerprint=data_hash, data_inventory=records,
                        history=history, synthetic=all(r.get("dataset_kind") == "synthetic" for r in rows))
@@ -132,14 +157,19 @@ def main():
     parser.add_argument("--manifest")
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--resume", help="last.pt (with sibling best.pt) or best.pt; output must be new")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--resume", help="last.pt (with sibling best.pt) or best.pt; output must be new")
+    start.add_argument("--pretrained", help="Trusted E0 checkpoint for a new run")
+    parser.add_argument("--encoder-only", action="store_true", help="Transfer only E0 encoder weights")
     parser.add_argument("--epochs", type=int, help="Total epoch count, including resumed epochs")
     parser.add_argument("--input-size", type=int)
     parser.add_argument("--smoke", action="store_true", help="Synthetic CPU workflow only, not real training")
     args = parser.parse_args()
+    if args.encoder_only and not args.pretrained:
+        parser.error("--encoder-only requires --pretrained")
     if args.smoke:
-        if args.manifest or args.resume:
-            parser.error("--smoke does not accept real data or resume")
+        if args.manifest or args.resume or args.pretrained:
+            parser.error("--smoke does not accept real data or checkpoints")
         from smoke import run_smoke
         run_smoke(args.output)
         return
@@ -152,7 +182,7 @@ def main():
             if value < (16 if key == "input_size" else 1):
                 parser.error(f"Invalid --{key.replace('_', '-')}")
             config[key] = value
-    train(config, args.manifest, args.output, args.device, args.resume)
+    train(config, args.manifest, args.output, args.device, args.resume, args.pretrained, args.encoder_only)
 
 
 if __name__ == "__main__":
